@@ -1,41 +1,33 @@
 {
   "project_info": {
-    "project_number": "829774161763",
-    "project_id": "edubba-1cb9b",
-    "storage_bucket": "edubba-1cb9b.firebasestorage.app"
+    "project_number": "1047493827588",
+    "project_id": "tanow-577",
+    "storage_bucket": "tanow-577.firebasestorage.app"
   },
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:829774161763:android:92ee4cef61f43457cd5556",
+        "mobilesdk_app_id": "1:1047493827588:android:8837e6f60117a4de88a951",
         "android_client_info": {
           "package_name": "com.tanow.app"
         }
       },
       "oauth_client": [
         {
-          "client_id": "829774161763-tf5b4o72d7qcnutfjooova9p9il91f9n.apps.googleusercontent.com",
-          "client_type": 1,
-          "android_info": {
-            "package_name": "com.tanow.app",
-            "certificate_hash": "c5f9f3e1bd8ca683951bcd2e143135afbd439f7f"
-          }
-        },
-        {
-          "client_id": "829774161763-7i42s8ob52gh8cs9tiu9qfd2kpe7hrjj.apps.googleusercontent.com",
+          "client_id": "1047493827588-epv5i0cr1d96jm9gh1snkh5pbgb4b6gm.apps.googleusercontent.com",
           "client_type": 3
         }
       ],
       "api_key": [
         {
-          "current_key": "AIzaSyCt6DGiR0N2gwo7aIES2A_-GsHbZL97_VQ"
+          "current_key": "AIzaSyD0EYAOHJRJC4RePwwFo14EZx0D8aFlXUM"
         }
       ],
       "services": {
         "appinvite_service": {
           "other_platform_oauth_client": [
             {
-              "client_id": "829774161763-7i42s8ob52gh8cs9tiu9qfd2kpe7hrjj.apps.googleusercontent.com",
+              "client_id": "1047493827588-epv5i0cr1d96jm9gh1snkh5pbgb4b6gm.apps.googleusercontent.com",
               "client_type": 3
             }
           ]
