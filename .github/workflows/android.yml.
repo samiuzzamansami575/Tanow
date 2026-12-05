@@ -1,0 +1,702 @@
+# Builds the Tanow Android app (APK) in the cloud. Run it from the Actions tab: Build Android app, Run workflow.
+# Everything it needs is written by this one file, so this is the only file you have to add for the Android build.
+name: Build Android app
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Copy the web app
+        run: |
+          mkdir -p native/www
+          cp index.html manifest.json firebase-sync.js icon-192.png icon-512.png maskable-512.png apple-touch-icon.png favicon-32.png native/www/
+
+      - name: Write the Capacitor project files
+        working-directory: native
+        run: |
+          cat > package.json <<'EOF'
+          {
+            "name": "tanow-native",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^7.0.0",
+              "@capacitor/cli": "^7.0.0",
+              "@capacitor/core": "^7.0.0",
+              "@capacitor/app": "^7.0.0",
+              "@capacitor/local-notifications": "^7.0.0",
+              "@capacitor-firebase/authentication": "^7.0.0",
+              "@aparajita/capacitor-biometric-auth": "^9.0.0"
+            }
+          }
+          EOF
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.tanow.app",
+            "appName": "Tanow",
+            "webDir": "www",
+            "android": { "allowMixedContent": false },
+            "plugins": {
+              "LocalNotifications": { "smallIcon": "ic_stat_tanow", "iconColor": "#4F56E0" },
+              "FirebaseAuthentication": { "skipNativeAuth": true, "providers": ["google.com"] }
+            }
+          }
+          EOF
+          cat > prepare.js <<'EOF'
+          // Adds permissions, the notification icon, notification tones and the home screen widget to the generated Android project.
+          const fs = require("fs"), path = require("path");
+          const root = path.join(__dirname, "android", "app", "src", "main");
+
+          // 1. permissions
+          const mf = path.join(root, "AndroidManifest.xml");
+          let x = fs.readFileSync(mf, "utf8");
+          const perms = ["POST_NOTIFICATIONS", "SCHEDULE_EXACT_ALARM", "RECEIVE_BOOT_COMPLETED", "VIBRATE", "USE_BIOMETRIC"];
+          perms.forEach(p => {
+            if (!x.includes("android.permission." + p)) x = x.replace("<application", '<uses-permission android:name="android.permission.' + p + '" />\n    <application');
+          });
+          fs.writeFileSync(mf, x);
+
+          // 2. small notification icon (a ring with a tick)
+          fs.mkdirSync(path.join(root, "res", "drawable"), { recursive: true });
+          fs.writeFileSync(path.join(root, "res", "drawable", "ic_stat_tanow.xml"),
+          '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">' +
+          '<path android:fillColor="#FFFFFFFF" android:pathData="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM10,17l-5,-5 1.41,-1.41L10,14.17l7.59,-7.59L19,8l-9,9z"/></vector>');
+
+          // 3. widget receiver in the manifest
+          x = fs.readFileSync(mf, "utf8");
+          if (!x.includes("TanowWidget")) {
+            x = x.replace("</application>",
+            '    <receiver android:name=".TanowWidget" android:exported="true">\n' +
+            '        <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>\n' +
+            '        <meta-data android:name="android.appwidget.provider" android:resource="@xml/tanow_widget_info" />\n' +
+            '    </receiver>\n</application>');
+            fs.writeFileSync(mf, x);
+          }
+
+          // 4. notification tones: a short one for reminders and a 60 second one for alarms (same patterns as the app)
+          const TONES = {
+            ring: [[880,150],[660,150],[880,150],[660,150],[880,150],[660,150]],
+            chime: [[1047,200],[1319,200],[1568,380]],
+            bell: [[880,700]],
+            beep: [[1000,110],[0,70],[1000,110],[0,70],[1000,110]],
+            marimba: [[659,120],[784,120],[880,120],[1047,260]],
+            soft: [[523,330],[659,330],[784,500]],
+            digital: [[1320,90],[880,90],[1320,90],[880,90]]
+          };
+          const RATE = 11025;
+          function render(pattern, totalMs, gapMs) {
+            const total = Math.floor(RATE * totalMs / 1000);
+            const buf = new Int16Array(total);
+            let pos = 0;
+            while (pos < total) {
+              for (const n of pattern) {
+                const len = Math.floor(RATE * n[1] / 1000);
+                for (let i = 0; i < len && pos + i < total; i++) {
+                  if (n[0] > 0) {
+                    const tt = i / RATE, d = n[1] / 1000;
+                    const env = Math.min(1, tt / 0.005) * Math.exp(-3 * tt / d);
+                    buf[pos + i] = Math.round(Math.sin(2 * Math.PI * n[0] * tt) * env * 0.8 * 32767);
+                  }
+                }
+                pos += len;
+                if (pos >= total) break;
+              }
+              pos += Math.floor(RATE * gapMs / 1000);
+            }
+            return buf;
+          }
+          function wav(buf) {
+            const data = Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+            const h = Buffer.alloc(44);
+            h.write("RIFF", 0); h.writeUInt32LE(36 + data.length, 4); h.write("WAVE", 8); h.write("fmt ", 12);
+            h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(RATE, 24);
+            h.writeUInt32LE(RATE * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write("data", 36); h.writeUInt32LE(data.length, 40);
+            return Buffer.concat([h, data]);
+          }
+          const raw = path.join(root, "res", "raw");
+          fs.mkdirSync(raw, { recursive: true });
+          Object.keys(TONES).forEach(id => {
+            const ms = TONES[id].reduce((a, n) => a + n[1], 0);
+            fs.writeFileSync(path.join(raw, "tanow_r_" + id + ".wav"), wav(render(TONES[id], ms + 200, 100000)));
+            fs.writeFileSync(path.join(raw, "tanow_a_" + id + ".wav"), wav(render(TONES[id], 60000, 700)));
+          });
+
+          // 5. home screen widget (shows today's tasks) and the small plugin that feeds it
+          fs.mkdirSync(path.join(root, "res", "layout"), { recursive: true });
+          fs.mkdirSync(path.join(root, "res", "xml"), { recursive: true });
+          fs.writeFileSync(path.join(root, "res", "drawable", "tanow_widget_bg.xml"),
+          '<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle"><solid android:color="#FF10131F" /><corners android:radius="22dp" /></shape>');
+          const tv = (id, size, color, extra) => '    <TextView android:id="@+id/' + id + '" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="' + size + 'sp" android:textColor="' + color + '" android:maxLines="1" android:ellipsize="end"' + (extra || '') + ' />\n';
+          fs.writeFileSync(path.join(root, "res", "layout", "tanow_widget.xml"),
+          '<?xml version="1.0" encoding="utf-8"?>\n<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/tw_root" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="14dp" android:background="@drawable/tanow_widget_bg">\n' +
+          tv("tw_title", 12, "#FF8C93FF", ' android:text="Tanow" android:textStyle="bold"') +
+          tv("tw_count", 16, "#FFFFFFFF", ' android:textStyle="bold" android:layout_marginBottom="6dp"') +
+          tv("tw_l1", 13, "#FFFFFFFF", ' android:layout_marginTop="2dp"') + tv("tw_l2", 13, "#FFFFFFFF", ' android:layout_marginTop="2dp"') +
+          tv("tw_l3", 13, "#FFFFFFFF", ' android:layout_marginTop="2dp"') + tv("tw_l4", 13, "#FFFFFFFF", ' android:layout_marginTop="2dp"') + '</LinearLayout>');
+          fs.writeFileSync(path.join(root, "res", "xml", "tanow_widget_info.xml"),
+          '<?xml version="1.0" encoding="utf-8"?>\n<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android" android:minWidth="250dp" android:minHeight="110dp" android:updatePeriodMillis="1800000" android:initialLayout="@layout/tanow_widget" android:resizeMode="horizontal|vertical" android:widgetCategory="home_screen" />');
+          const jdir = path.join(root, "java", "com", "tanow", "app");
+          fs.mkdirSync(jdir, { recursive: true });
+          fs.writeFileSync(path.join(jdir, "TanowWidget.java"), [
+          'package com.tanow.app;',
+          'import android.app.PendingIntent;',
+          'import android.appwidget.AppWidgetManager;',
+          'import android.appwidget.AppWidgetProvider;',
+          'import android.content.Context;',
+          'import android.content.Intent;',
+          'import android.view.View;',
+          'import android.widget.RemoteViews;',
+          'import org.json.JSONArray;',
+          'import org.json.JSONObject;',
+          'public class TanowWidget extends AppWidgetProvider {',
+          '    static final String PREFS = "TanowWidget";',
+          '    @Override',
+          '    public void onUpdate(Context context, AppWidgetManager manager, int[] ids) {',
+          '        for (int id : ids) { manager.updateAppWidget(id, build(context)); }',
+          '    }',
+          '    static RemoteViews build(Context context) {',
+          '        RemoteViews v = new RemoteViews(context.getPackageName(), R.layout.tanow_widget);',
+          '        int[] lines = { R.id.tw_l1, R.id.tw_l2, R.id.tw_l3, R.id.tw_l4 };',
+          '        for (int l : lines) { v.setViewVisibility(l, View.GONE); }',
+          '        String json = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("json", "");',
+          '        int n = 0;',
+          '        try {',
+          '            if (json != null && json.length() > 0) {',
+          '                JSONObject o = new JSONObject(json);',
+          '                n = o.optInt("n", 0);',
+          '                JSONArray a = o.optJSONArray("i");',
+          '                if (a != null) {',
+          '                    for (int k = 0; k < a.length() && k < 4; k++) {',
+          '                        JSONObject it = a.getJSONObject(k);',
+          '                        boolean late = it.optInt("o", 0) == 1;',
+          '                        v.setTextViewText(lines[k], it.optString("t", "") + "   " + it.optString("n", ""));',
+          '                        v.setTextColor(lines[k], late ? 0xFFFF8A80 : 0xFFFFFFFF);',
+          '                        v.setViewVisibility(lines[k], View.VISIBLE);',
+          '                    }',
+          '                }',
+          '            }',
+          '        } catch (Exception e) { }',
+          '        v.setTextViewText(R.id.tw_count, n == 0 ? "Nothing due today" : (n + (n == 1 ? " task today" : " tasks today")));',
+          '        Intent open = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());',
+          '        if (open != null) {',
+          '            PendingIntent pi = PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);',
+          '            v.setOnClickPendingIntent(R.id.tw_root, pi);',
+          '        }',
+          '        return v;',
+          '    }',
+          '}'].join("\n"));
+          fs.writeFileSync(path.join(jdir, "TanowWidgetPlugin.java"), [
+          'package com.tanow.app;',
+          'import android.appwidget.AppWidgetManager;',
+          'import android.content.ComponentName;',
+          'import android.content.Context;',
+          'import com.getcapacitor.Plugin;',
+          'import com.getcapacitor.PluginCall;',
+          'import com.getcapacitor.PluginMethod;',
+          'import com.getcapacitor.annotation.CapacitorPlugin;',
+          '@CapacitorPlugin(name = "TanowWidget")',
+          'public class TanowWidgetPlugin extends Plugin {',
+          '    @PluginMethod',
+          '    public void update(PluginCall call) {',
+          '        String json = call.getString("json", "");',
+          '        Context c = getContext();',
+          '        c.getSharedPreferences(TanowWidget.PREFS, Context.MODE_PRIVATE).edit().putString("json", json).apply();',
+          '        AppWidgetManager m = AppWidgetManager.getInstance(c);',
+          '        int[] ids = m.getAppWidgetIds(new ComponentName(c, TanowWidget.class));',
+          '        for (int id : ids) { m.updateAppWidget(id, TanowWidget.build(c)); }',
+          '        call.resolve();',
+          '    }',
+          '}'].join("\n"));
+          fs.writeFileSync(path.join(jdir, "MainActivity.java"), [
+          'package com.tanow.app;',
+          'import android.os.Bundle;',
+          'import com.getcapacitor.BridgeActivity;',
+          'public class MainActivity extends BridgeActivity {',
+          '    @Override',
+          '    public void onCreate(Bundle savedInstanceState) {',
+          '        registerPlugin(TanowWidgetPlugin.class);',
+          '        super.onCreate(savedInstanceState);',
+          '    }',
+          '}'].join("\n"));
+          console.log("Android project prepared");
+          EOF
+
+      - name: Install
+        working-directory: native
+        run: npm install --legacy-peer-deps
+
+      - name: Add Android
+        working-directory: native
+        run: npx cap add android
+
+      - name: Add the Google sign-in file (only if you added google-services.json)
+        run: |
+          if [ -f google-services.json ]; then cp google-services.json native/android/app/google-services.json; echo "Found google-services.json, Google sign-in is on"; else echo "No google-services.json found, so Google sign-in stays off in the app (email sign-in still works)"; fi
+
+      - name: Prepare Android
+        working-directory: native
+        run: node prepare.js
+
+      - name: Ringtone picker (phone ringtones and your own sound files)
+        working-directory: native/android
+        run: |
+          D=app/src/main/java/com/tanow/app
+          cat > $D/TanowSoundPlugin.java <<'JAVA'
+          package com.tanow.app;
+
+          import android.app.Activity;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.media.AudioAttributes;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.MediaStore;
+          import android.provider.OpenableColumns;
+          import androidx.activity.result.ActivityResult;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.ActivityCallback;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          @CapacitorPlugin(name = "TanowSound")
+          public class TanowSoundPlugin extends Plugin {
+              private Ringtone playing;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              // Opens the phone's own ringtone picker (ringtones, alarms and notification sounds).
+              @PluginMethod
+              public void pickRingtone(PluginCall call) {
+                  Boolean alarm = call.getBoolean("alarm", true);
+                  Intent i = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALL);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, false);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, alarm ? "Alarm sound" : "Reminder sound");
+                  startActivityForResult(call, i, "ringtoneResult");
+              }
+
+              @ActivityCallback
+              private void ringtoneResult(final PluginCall call, ActivityResult result) {
+                  if (call == null) return;
+                  if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+                      call.reject("cancelled");
+                      return;
+                  }
+                  final Uri uri = result.getData().getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
+                  if (uri == null) {
+                      call.reject("cancelled");
+                      return;
+                  }
+                  final String title = titleOf(uri);
+                  final Boolean alarm = call.getBoolean("alarm", true);
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          JSObject o = new JSObject();
+                          o.put("uri", uri.toString());
+                          o.put("title", title);
+                          if (alarm) {
+                              Uri looped = loopIt(uri, title);
+                              if (looped != null) o.put("loopUri", looped.toString());
+                          }
+                          call.resolve(o);
+                      }
+                  }).start();
+              }
+
+              // Lets the person choose any audio file; it is copied into the phone's sound library so the system can play it.
+              @PluginMethod
+              public void pickFile(PluginCall call) {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("audio/*");
+                  startActivityForResult(call, i, "fileResult");
+              }
+
+              @ActivityCallback
+              private void fileResult(final PluginCall call, ActivityResult result) {
+                  if (call == null) return;
+                  if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
+                      call.reject("cancelled");
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                      call.reject("Your own files need Android 10 or newer");
+                      return;
+                  }
+                  final Uri src = result.getData().getData();
+                  final Boolean alarm = call.getBoolean("alarm", true);
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              String name = displayName(src);
+                              String base = name;
+                              int dot = base.lastIndexOf('.');
+                              if (dot > 0) base = base.substring(0, dot);
+                              ContentResolver cr = getContext().getContentResolver();
+                              String mime = cr.getType(src);
+                              if (mime == null) mime = "audio/mpeg";
+                              ContentValues v = new ContentValues();
+                              v.put(MediaStore.Audio.Media.DISPLAY_NAME, "Tanow " + name);
+                              v.put(MediaStore.Audio.Media.MIME_TYPE, mime);
+                              v.put(MediaStore.Audio.Media.RELATIVE_PATH, alarm ? "Alarms/Tanow" : "Notifications/Tanow");
+                              if (alarm) {
+                                  v.put(MediaStore.Audio.Media.IS_ALARM, 1);
+                              } else {
+                                  v.put(MediaStore.Audio.Media.IS_NOTIFICATION, 1);
+                              }
+                              Uri dst = cr.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
+                              if (dst == null) {
+                                  call.reject("Could not save that sound");
+                                  return;
+                              }
+                              InputStream in = cr.openInputStream(src);
+                              OutputStream out = cr.openOutputStream(dst);
+                              if (in == null || out == null) {
+                                  call.reject("Could not save that sound");
+                                  return;
+                              }
+                              byte[] buf = new byte[8192];
+                              int n;
+                              while ((n = in.read(buf)) > 0) {
+                                  out.write(buf, 0, n);
+                              }
+                              out.close();
+                              in.close();
+                              JSObject o = new JSObject();
+                              o.put("uri", dst.toString());
+                              o.put("title", base);
+                              if (alarm) {
+                                  Uri looped = loopIt(src, base);
+                                  if (looped != null) o.put("loopUri", looped.toString());
+                              }
+                              call.resolve(o);
+                          } catch (Exception e) {
+                              call.reject("Could not save that sound");
+                          }
+                      }
+                  }).start();
+              }
+
+              // Creates a notification channel that plays the chosen sound. Alarm channels use the alarm volume.
+              @PluginMethod
+              public void setChannel(PluginCall call) {
+                  String id = call.getString("id");
+                  String name = call.getString("name", "Tanow");
+                  String uri = call.getString("uri");
+                  Boolean alarm = call.getBoolean("alarm", false);
+                  if (id == null || uri == null) {
+                      call.reject("Missing sound");
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+                      NotificationChannel ch = new NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH);
+                      AudioAttributes aa = new AudioAttributes.Builder()
+                              .setUsage(alarm ? AudioAttributes.USAGE_ALARM : AudioAttributes.USAGE_NOTIFICATION)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build();
+                      ch.setSound(Uri.parse(uri), aa);
+                      ch.enableVibration(true);
+                      ch.setVibrationPattern(new long[] {0, 400, 200, 400});
+                      ch.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
+                      nm.createNotificationChannel(ch);
+                  }
+                  call.resolve();
+              }
+
+              // Plays the chosen sound for a few seconds so the person can hear it.
+              @PluginMethod
+              public void preview(PluginCall call) {
+                  String uri = call.getString("uri");
+                  Boolean alarm = call.getBoolean("alarm", false);
+                  stopNow();
+                  if (uri != null) {
+                      try {
+                          playing = RingtoneManager.getRingtone(getContext(), Uri.parse(uri));
+                          if (playing != null) {
+                              playing.setAudioAttributes(new AudioAttributes.Builder()
+                                      .setUsage(alarm ? AudioAttributes.USAGE_ALARM : AudioAttributes.USAGE_NOTIFICATION)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                      .build());
+                              playing.play();
+                              handler.postDelayed(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      stopNow();
+                                  }
+                              }, 4000);
+                          }
+                      } catch (Exception e) {
+                          // a sound that cannot be previewed is still saved
+                      }
+                  }
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void stopPreview(PluginCall call) {
+                  stopNow();
+                  call.resolve();
+              }
+
+              private void stopNow() {
+                  try {
+                      if (playing != null && playing.isPlaying()) playing.stop();
+                  } catch (Exception e) {
+                      // ignore
+                  }
+                  playing = null;
+              }
+
+              // Builds a 60 second looped copy for alarms. Uses reflection so the plugin still works if that part is left out of a build.
+              private Uri loopIt(Uri src, String title) {
+                  try {
+                      Class<?> c = Class.forName("com.tanow.app.TanowLoop");
+                      java.lang.reflect.Method m = c.getMethod("render", Context.class, Uri.class, String.class);
+                      Object r = m.invoke(null, getContext(), src, title);
+                      if (r instanceof Uri) return (Uri) r;
+                  } catch (Throwable t) {
+                      // no looped copy: the sound plays once
+                  }
+                  return null;
+              }
+
+              private String titleOf(Uri uri) {
+                  try {
+                      Ringtone r = RingtoneManager.getRingtone(getContext(), uri);
+                      if (r != null) {
+                          String t = r.getTitle(getContext());
+                          if (t != null && t.length() > 0) return t;
+                      }
+                  } catch (Exception e) {
+                      // fall through
+                  }
+                  return "Phone sound";
+              }
+
+              private String displayName(Uri uri) {
+                  String name = "sound";
+                  Cursor c = null;
+                  try {
+                      c = getContext().getContentResolver().query(uri, null, null, null, null);
+                      if (c != null && c.moveToFirst()) {
+                          int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (idx >= 0) {
+                              String n = c.getString(idx);
+                              if (n != null && n.length() > 0) name = n;
+                          }
+                      }
+                  } catch (Exception e) {
+                      // keep the default name
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  return name;
+              }
+          }
+          JAVA
+          cat > $D/TanowLoop.java <<'JAVA'
+          package com.tanow.app;
+
+          import android.content.ContentResolver;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.media.MediaCodec;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.provider.MediaStore;
+          import java.io.ByteArrayOutputStream;
+          import java.io.OutputStream;
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+
+          // Turns any sound into a 60 second looped WAV in the phone's Alarms folder, so an alarm rings for a full minute.
+          public class TanowLoop {
+              private static final int SECONDS = 60;
+
+              public static Uri render(Context ctx, Uri src, String title) throws Exception {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null;
+                  MediaExtractor ex = new MediaExtractor();
+                  MediaCodec codec = null;
+                  try {
+                      ex.setDataSource(ctx, src, null);
+                      int track = -1;
+                      MediaFormat fmt = null;
+                      for (int i = 0; i < ex.getTrackCount(); i++) {
+                          MediaFormat f = ex.getTrackFormat(i);
+                          String m = f.getString(MediaFormat.KEY_MIME);
+                          if (m != null && m.startsWith("audio/")) {
+                              track = i;
+                              fmt = f;
+                              break;
+                          }
+                      }
+                      if (track < 0 || fmt == null) return null;
+                      ex.selectTrack(track);
+                      codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME));
+                      codec.configure(fmt, null, null, 0);
+                      codec.start();
+                      int rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                      int ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                      ByteArrayOutputStream pcm = new ByteArrayOutputStream();
+                      MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                      boolean inDone = false;
+                      boolean outDone = false;
+                      int guard = 0;
+                      while (!outDone && guard < 200000) {
+                          guard++;
+                          if (!inDone) {
+                              int ii = codec.dequeueInputBuffer(10000);
+                              if (ii >= 0) {
+                                  ByteBuffer b = codec.getInputBuffer(ii);
+                                  int n = b == null ? -1 : ex.readSampleData(b, 0);
+                                  if (n < 0) {
+                                      codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                      inDone = true;
+                                  } else {
+                                      codec.queueInputBuffer(ii, 0, n, ex.getSampleTime(), 0);
+                                      ex.advance();
+                                  }
+                              }
+                          }
+                          int oi = codec.dequeueOutputBuffer(info, 10000);
+                          if (oi >= 0) {
+                              ByteBuffer ob = codec.getOutputBuffer(oi);
+                              if (ob != null && info.size > 0) {
+                                  byte[] chunk = new byte[info.size];
+                                  ob.position(info.offset);
+                                  ob.get(chunk);
+                                  pcm.write(chunk, 0, chunk.length);
+                              }
+                              codec.releaseOutputBuffer(oi, false);
+                              if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone = true;
+                              if ((long) pcm.size() >= (long) rate * ch * 2 * SECONDS) outDone = true;
+                          } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              MediaFormat of = codec.getOutputFormat();
+                              rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                              ch = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                          }
+                      }
+                      byte[] data = pcm.toByteArray();
+                      int frame = ch * 2;
+                      int len = data.length - (data.length % frame);
+                      if (len <= 0) return null;
+                      long total = (long) rate * frame * SECONDS;
+                      ContentResolver cr = ctx.getContentResolver();
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.Audio.Media.DISPLAY_NAME, "Tanow loop " + title + ".wav");
+                      v.put(MediaStore.Audio.Media.MIME_TYPE, "audio/x-wav");
+                      v.put(MediaStore.Audio.Media.RELATIVE_PATH, "Alarms/Tanow");
+                      v.put(MediaStore.Audio.Media.IS_ALARM, 1);
+                      Uri dst = cr.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
+                      if (dst == null) return null;
+                      OutputStream out = cr.openOutputStream(dst);
+                      if (out == null) return null;
+                      out.write(header(ch, rate, total));
+                      long left = total;
+                      int pos = 0;
+                      while (left > 0) {
+                          int n = (int) Math.min((long) (len - pos), left);
+                          out.write(data, pos, n);
+                          pos = (pos + n) % len;
+                          left -= n;
+                      }
+                      out.close();
+                      return dst;
+                  } finally {
+                      try {
+                          if (codec != null) {
+                              codec.stop();
+                              codec.release();
+                          }
+                      } catch (Exception e) {
+                          // ignore
+                      }
+                      ex.release();
+                  }
+              }
+
+              private static byte[] header(int ch, int rate, long dataLen) {
+                  ByteBuffer b = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+                  b.put(new byte[] {'R', 'I', 'F', 'F'});
+                  b.putInt((int) (36 + dataLen));
+                  b.put(new byte[] {'W', 'A', 'V', 'E'});
+                  b.put(new byte[] {'f', 'm', 't', ' '});
+                  b.putInt(16);
+                  b.putShort((short) 1);
+                  b.putShort((short) ch);
+                  b.putInt(rate);
+                  b.putInt(rate * ch * 2);
+                  b.putShort((short) (ch * 2));
+                  b.putShort((short) 16);
+                  b.put(new byte[] {'d', 'a', 't', 'a'});
+                  b.putInt((int) dataLen);
+                  return b.array();
+              }
+          }
+          JAVA
+          sed -i 's/registerPlugin(TanowWidgetPlugin.class);/registerPlugin(TanowWidgetPlugin.class);\n        registerPlugin(TanowSoundPlugin.class);/' $D/MainActivity.java
+          grep -n registerPlugin $D/MainActivity.java
+
+      - name: App icon (skipped quietly if it fails)
+        working-directory: native
+        continue-on-error: true
+        run: |
+          mkdir -p assets
+          convert ../icon-512.png -resize 1024x1024 assets/icon-only.png
+          cp assets/icon-only.png assets/icon-foreground.png
+          npx --yes @capacitor/assets generate --android --iconBackgroundColor '#000615' --iconBackgroundColorDark '#000615'
+
+      - name: Sync
+        working-directory: native
+        run: npx cap sync android
+
+      - name: Use your fixed signing key (so each build installs over the last one)
+        env:
+          KEY: ${{ secrets.TANOW_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KEY" ]; then echo "$KEY" | base64 -d > ~/.android/debug.keystore; echo "Using your fixed key"; else echo "No fixed key found, this build gets a temporary key"; fi
+
+      - name: Build the APK
+        working-directory: native/android
+        run: |
+          chmod +x gradlew
+          D=app/src/main/java/com/tanow/app
+          ./gradlew assembleDebug || { echo "Build failed with the sound looping part, building again without it"; rm -f $D/TanowLoop.java; ./gradlew assembleDebug; } || { echo "Build failed with the ringtone picker, building again without it"; rm -f $D/TanowSoundPlugin.java $D/TanowLoop.java; sed -i '/TanowSoundPlugin/d' $D/MainActivity.java; ./gradlew assembleDebug; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tanow-Android-APK
+          path: native/android/app/build/outputs/apk/debug/app-debug.apk
