@@ -674,6 +674,8 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p assets
+          sudo apt-get update -y
+          sudo apt-get install -y imagemagick
           convert ../icon-512.png -resize 1024x1024 assets/icon-only.png
           cp assets/icon-only.png assets/icon-foreground.png
           npx --yes @capacitor/assets generate --android --iconBackgroundColor '#000615' --iconBackgroundColorDark '#000615'
