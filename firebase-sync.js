@@ -105,7 +105,7 @@ function friendly(e) {
     "unavailable": "No internet connection"
   };
   const err = new Error(m[c] || (e && e.message) || "Something went wrong");
-  err.friendly = m[c] || "Something went wrong, try again";
+  err.friendly = m[c] || ("Something went wrong: " + String(c || (e && (e.message || e.errorMessage)) || "unknown").slice(0, 140));
   err.code = c;
   return err;
 }
