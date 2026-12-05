@@ -317,7 +317,13 @@ async function start() {
         if (!P || !P.signInWithGoogle) {
           const e = new Error("native"); e.friendly = "Google sign-in needs the google-services.json file in the Android build. Use email and password for now"; return Promise.reject(e);
         }
-        return wrap(P.signInWithGoogle().then(r => {
+        /* newest Google sign-in first; if the phone cannot do it, fall back to the classic one */
+        const tryGoogle = () => P.signInWithGoogle().catch(e => {
+          const m = String((e && (e.message || e.errorMessage)) || e || "").toLowerCase();
+          if (m.indexOf("cancel") >= 0) throw e;
+          return P.signInWithGoogle({ useCredentialManager: false });
+        });
+        return wrap(tryGoogle().then(r => {
           const tok = r && r.credential && r.credential.idToken;
           if (!tok) throw new Error("no token");
           return A.signInWithCredential(auth, A.GoogleAuthProvider.credential(tok));
