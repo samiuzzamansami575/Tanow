@@ -691,6 +691,8 @@ jobs:
         run: |
           mkdir -p ~/.android
           if [ -n "$KEY" ]; then echo "$KEY" | base64 -d > ~/.android/debug.keystore; echo "Using your fixed key"; else echo "No fixed key found, this build gets a temporary key"; fi
+          echo "KEY FINGERPRINT USED BY THIS BUILD:"
+          keytool -list -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | grep "SHA1:" || echo "could not read the key"
 
       - name: Build the APK
         working-directory: native/android
