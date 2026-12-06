@@ -699,6 +699,16 @@ jobs:
           D=app/src/main/java/com/tanow/app
           ./gradlew assembleDebug || { echo "Build failed with the sound looping part, building again without it"; rm -f $D/TanowLoop.java; ./gradlew assembleDebug; } || { echo "Build failed with the ringtone picker, building again without it"; rm -f $D/TanowSoundPlugin.java $D/TanowLoop.java; sed -i '/TanowSoundPlugin/d' $D/MainActivity.java; ./gradlew assembleDebug; }
 
+      - name: Check what the finished APK really contains
+        run: |
+          APK=native/android/app/build/outputs/apk/debug/app-debug.apk
+          AS=$(ls $ANDROID_HOME/build-tools/*/apksigner | tail -1)
+          echo "=== KEY INSIDE THE APK ==="
+          $AS verify --print-certs $APK 2>&1 | grep -i "SHA-1" || echo "could not read the APK key"
+          echo "=== GOOGLE LOGIN ID INSIDE THE APP ==="
+          grep -rh "default_web_client_id\|gcm_defaultSenderId\|project_id" native/android/app/build/generated/res 2>/dev/null | head -5 || true
+          grep -n "google-services" native/android/app/build.gradle | head -5 || true
+
       - uses: actions/upload-artifact@v4
         with:
           name: Tanow-Android-APK
